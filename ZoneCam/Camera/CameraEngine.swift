@@ -73,7 +73,9 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: Main thread state
 
-    private var hardwareControl: AVCaptureControl?
+    /// An `AVCaptureControl`, a type that only exists from iOS 18.
+    private var hardwareControl: NSObject?
+    private var isSavingMovie = false
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
     init(settings: AppSettings, store: ShotStore) {
@@ -129,6 +131,8 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.wantsRunning = true
                 self.restartsLeft = 3
                 if !self.session.isRunning { self.session.startRunning() }
+                // Restores settings that stopping may have interrupted, such as a focus pull.
+                self.applyControls()
                 self.startMeter()
             }
         }
@@ -137,9 +141,10 @@ final class CameraEngine: NSObject, ObservableObject {
     @MainActor func stop() {
         UIApplication.shared.isIdleTimerDisabled = false
         // Gives a clip that is still recording time to be saved after the app leaves the screen.
-        if isRecording, backgroundTask == .invalid {
+        if isRecording || isSavingMovie, backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
-                Task { @MainActor in self?.endBackgroundTask() }
+                // Called on the main thread, and the task must end before this returns.
+                MainActor.assumeIsolated { self?.endBackgroundTask() }
             }
         }
         sessionQueue.async {
@@ -416,9 +421,13 @@ final class CameraEngine: NSObject, ObservableObject {
         let receiver = MovieReceiver { [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
+                self.isSavingMovie = true
                 self.isRecording = false
                 self.audioLevels = []
-                defer { self.endBackgroundTask() }
+                defer {
+                    self.isSavingMovie = false
+                    self.endBackgroundTask()
+                }
                 if let error { self.message = error.localizedDescription }
                 guard FileManager.default.fileExists(atPath: url.path) else { return }
                 do {
@@ -433,6 +442,7 @@ final class CameraEngine: NSObject, ObservableObject {
             guard let connection = self.movieOutput.connection(with: .video), connection.isActive else {
                 DispatchQueue.main.async {
                     self.isRecording = false
+                    Task { @MainActor in self.endBackgroundTask() }
                     self.message = "Video isn't ready yet. Try again in a moment."
                 }
                 return
@@ -480,7 +490,7 @@ private extension CameraEngine {
         let rates = allFrameRates.filter { fps in formats.contains { supports($0, fps: fps) } }
         var next = video
         if !rates.contains(next.fps), let nearest = rates.min(by: { abs($0 - video.fps) < abs($1 - video.fps) }) { next.fps = nearest }
-        if next.codec == .proRes, !formats.contains(where: isProRes) { next.codec = .hevc }
+        if next.codec == .proRes, !formats.contains(where: { isProRes($0) && supports($0, fps: next.fps) }) { next.codec = .hevc }
         if next.appleLog, !formats.contains(where: { $0.supportedColorSpaces.contains(.appleLog) && supports($0, fps: next.fps) }) {
             next.appleLog = false
         }
@@ -624,7 +634,7 @@ private extension CameraEngine {
         }
         let videoFormats = Self.ultraHD(device)
         let rates = Self.allFrameRates.filter { fps in videoFormats.contains { Self.supports($0, fps: fps) } }
-        let codecs: [VideoCodec] = videoFormats.contains(where: Self.isProRes) ? [.hevc, .proRes] : [.hevc]
+        let codecs: [VideoCodec] = videoFormats.contains(where: { Self.isProRes($0) && Self.supports($0, fps: liveVideo.fps) }) ? [.hevc, .proRes] : [.hevc]
         let log = videoFormats.contains { $0.supportedColorSpaces.contains(.appleLog) && Self.supports($0, fps: liveVideo.fps) }
 
         DispatchQueue.main.async {
@@ -712,20 +722,22 @@ private extension CameraEngine {
     func syncHardwareControl() {
         guard #available(iOS 18.0, *) else { return }
         if let picker = hardwareControl as? AVCaptureIndexPicker {
-            let titles = picker.localizedIndexTitles
-            let title: String? = switch picker.localizedTitle {
-            case "Shutter": controls.shutter.map(Readout.shutter)
-            case "ISO": controls.iso.map(Readout.iso)
-            default: nil
+            let value: Double, stops: [Double]
+            switch picker.localizedTitle {
+            case "Shutter": (value, stops) = (controls.shutter ?? reading.duration, Ladder.within(limits.duration, Ladder.shutter))
+            case "ISO": (value, stops) = (controls.iso ?? reading.iso, Ladder.within(limits.iso, Ladder.iso))
+            default: return
             }
-            if let title, let index = titles.firstIndex(of: title), index != picker.selectedIndex { picker.selectedIndex = index }
+            let index = Ladder.nearestIndex(to: log2(value), in: stops.map { log2($0) })
+            if index < picker.localizedIndexTitles.count, index != picker.selectedIndex { picker.selectedIndex = index }
         } else if let slider = hardwareControl as? AVCaptureSlider {
-            let value: Float? = switch slider.localizedTitle {
-            case "Focus": controls.focus.map { Float($0.clamped(to: 0...1)) }
-            case "Exposure": Float(controls.compensation.clamped(to: -3...3))
-            default: nil
+            let value: Float
+            switch slider.localizedTitle {
+            case "Focus": value = Float((controls.focus ?? reading.focus).clamped(to: 0...1))
+            case "Exposure": value = Float(controls.compensation.clamped(to: -3...3))
+            default: return
             }
-            if let value, abs(value - slider.value) > 0.001 { slider.value = value }
+            if abs(value - slider.value) > 0.001 { slider.value = value }
         }
     }
 
@@ -832,7 +844,7 @@ private extension CameraEngine {
                 }
                 // The completion never arrives if the camera stops first, so a timeout backs it up.
                 let once = Once { continuation.resume() }
-                self.sessionQueue.asyncAfter(deadline: .now() + pair.duration + 2) { once.run() }
+                self.sessionQueue.asyncAfter(deadline: .now() + pair.duration * 4 + 2) { once.run() }
                 self.expose(device, pair) { self.sessionQueue.async { once.run() } }
             }
         }
@@ -873,7 +885,8 @@ extension CameraEngine {
 
 @available(iOS 18.0, *)
 extension CameraEngine: AVCaptureSessionControlsDelegate {
-    func sessionControlsDidBecomeActive(_ session: AVCaptureSession) {}
+    // In Auto the value drifts, so catch up as the button is first touched.
+    func sessionControlsDidBecomeActive(_ session: AVCaptureSession) { syncHardwareControl() }
     func sessionControlsWillEnterFullscreenAppearance(_ session: AVCaptureSession) {}
     func sessionControlsWillExitFullscreenAppearance(_ session: AVCaptureSession) {}
     func sessionControlsDidBecomeInactive(_ session: AVCaptureSession) {}
