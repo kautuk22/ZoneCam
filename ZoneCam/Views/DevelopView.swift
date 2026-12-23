@@ -6,10 +6,11 @@ struct DevelopView: View {
     @StateObject private var session: DevelopSession
     @State private var zone = 5
     @State private var note: String?
-    private let shot: Shot
+    /// State, so that saving a copy cannot swap in a different shot underneath the open editor.
+    @State private var shot: Shot
 
     init(shot: Shot, url: URL) {
-        self.shot = shot
+        _shot = State(initialValue: shot)
         _session = StateObject(wrappedValue: DevelopSession(url: url, edit: shot.edit ?? DevelopEdit()))
     }
 
@@ -65,7 +66,8 @@ struct DevelopView: View {
                 let data = try await session.export()
                 var details = shot.details
                 details.format = "HEIF edit"
-                try await store.add(data, fileExtension: "heic", details: details, toPhotos: settings.saveToPhotos)
+                let copy = try await store.add(data, fileExtension: "heic", details: details)
+                if settings.saveToPhotos { try await store.copyToPhotos(copy) }
                 note = settings.saveToPhotos ? "Saved to the library and Photos." : "Saved to the library."
             } catch {
                 note = error.localizedDescription

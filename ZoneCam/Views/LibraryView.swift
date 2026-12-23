@@ -47,6 +47,8 @@ struct LibraryView: View {
         }
         .foregroundStyle(Theme.text)
         .tint(Theme.manual)
+        // Pins the shot on show, so a newly saved one does not take its place.
+        .onChange(of: selected?.id, initial: true) { selectedID = selected?.id }
     }
 
     private var grid: some View {

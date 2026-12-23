@@ -59,7 +59,7 @@ final class ShotStore: ObservableObject {
     func thumbnailURL(for shot: Shot) -> URL { thumbnails.appendingPathComponent(shot.id.uuidString + ".jpg") }
 
     @discardableResult
-    func add(_ data: Data, fileExtension: String, details: ShotDetails, toPhotos: Bool) async throws -> Shot {
+    func add(_ data: Data, fileExtension: String, details: ShotDetails) async throws -> Shot {
         var shot = Shot(fileName: nextName(fileExtension), details: details)
         let url = url(for: shot), thumbnail = thumbnailURL(for: shot)
         shot.flag = try await Task.detached(priority: .userInitiated) {
@@ -67,17 +67,16 @@ final class ShotStore: ObservableObject {
             return Thumbnailer.makeForPhoto(url, saveTo: thumbnail)
         }.value
         insert(shot)
-        if toPhotos { try await copyToPhotos(url, type: .photo) }
         return shot
     }
 
-    func add(movie temporary: URL, details: ShotDetails, toPhotos: Bool) async throws {
+    func add(movie temporary: URL, details: ShotDetails) async throws -> Shot {
         let shot = Shot(fileName: nextName("mov"), details: details)
         let url = url(for: shot)
         try FileManager.default.moveItem(at: temporary, to: url)
         await Thumbnailer.makeForMovie(url, saveTo: thumbnailURL(for: shot))
         insert(shot)
-        if toPhotos { try await copyToPhotos(url, type: .video) }
+        return shot
     }
 
     func update(_ id: Shot.ID, _ change: (inout Shot) -> Void) {
@@ -122,7 +121,8 @@ final class ShotStore: ObservableObject {
         return String(format: "ZONE_%04d.", number) + fileExtension
     }
 
-    private func copyToPhotos(_ url: URL, type: PHAssetResourceType) async throws {
+    func copyToPhotos(_ shot: Shot) async throws {
+        let url = url(for: shot), type: PHAssetResourceType = shot.isVideo ? .video : .photo
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else { throw StoreError.photosDenied }
         try await PHPhotoLibrary.shared().performChanges {

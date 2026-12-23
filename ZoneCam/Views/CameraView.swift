@@ -94,7 +94,7 @@ struct CameraView: View {
         HStack {
             Button { open(.setup) } label: {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(camera.mode == .video ? settings.video.codec.rawValue : settings.photoFormat.short)
+                    Text(camera.mode == .video ? settings.video.codec.rawValue : camera.format.short)
                         .font(.subheadline.weight(.semibold))
                     Text(roomLeft).font(.caption).foregroundStyle(Theme.quiet)
                 }
@@ -234,7 +234,7 @@ struct CameraView: View {
             let minutes = Int(free / (settings.video.codec.gigabytesPerMinute * settings.video.fps / 24))
             return minutes > 120 ? "about \(minutes / 60) h left" : "about \(minutes) min left"
         }
-        return "about \(Int(free * 1000 / settings.photoFormat.typicalMegabytes)) left"
+        return "about \(Int(free * 1000 / camera.format.typicalMegabytes)) left"
     }
 
     private func open(_ next: Sheet) {
@@ -246,7 +246,11 @@ struct CameraView: View {
         guard sheet == nil else { return }
         if camera.mode != .video, !camera.isCapturing {
             blink = true
-            withAnimation(.easeOut(duration: 0.18)) { blink = false }
+            // A separate update, or SwiftUI never draws the black frame.
+            Task {
+                try? await Task.sleep(for: .milliseconds(50))
+                withAnimation(.easeOut(duration: 0.18)) { blink = false }
+            }
         }
         camera.shutterPressed()
     }

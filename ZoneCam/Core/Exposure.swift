@@ -45,6 +45,7 @@ enum ExposureSolver {
     /// because the meter lags a few frames behind; larger steps make the exposure pulse.
     static func semiAutomatic(_ controls: ManualControls, reading: ExposureReading, limits: ExposureLimits) -> ExposurePair? {
         let total = reading.iso * reading.duration * pow(2, -reading.offset * 0.25)
+        guard total.isFinite, total > 0 else { return nil }
         let next: ExposurePair
         switch (controls.shutter, controls.iso) {
         case let (shutter?, nil):

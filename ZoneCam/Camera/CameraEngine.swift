@@ -18,6 +18,8 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published private(set) var lenses: [Lens] = []
     @Published private(set) var lensID = ""
     @Published private(set) var formats: [PhotoFormat] = [.heif12]
+    /// What this lens will shoot. `settings.photoFormat` keeps what the photographer asked for.
+    @Published private(set) var format = PhotoFormat.heif12
     @Published private(set) var videoCodecs: [VideoCodec] = [.hevc]
     @Published private(set) var frameRates: [Double] = [24, 30]
     @Published private(set) var supportsAppleLog = false
@@ -66,6 +68,13 @@ final class CameraEngine: NSObject, ObservableObject {
     private var hardwareChoice = HardwareDial.shutter
     private var movieReceiver: MovieReceiver?
     private var cancellables = Set<AnyCancellable>()
+    private var wantsRunning = false
+    private var restartsLeft = 0
+
+    // MARK: Main thread state
+
+    private var hardwareControl: AVCaptureControl?
+    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
     init(settings: AppSettings, store: ShotStore) {
         self.settings = settings
@@ -85,7 +94,12 @@ final class CameraEngine: NSObject, ObservableObject {
         NotificationCenter.default.publisher(for: Notification.Name("AVCaptureSessionRuntimeErrorNotification"), object: session)
             .sink { [weak self] _ in
                 guard let self else { return }
-                self.sessionQueue.async { self.session.startRunning() }
+                self.sessionQueue.async {
+                    guard self.wantsRunning, self.restartsLeft > 0 else { return }
+                    self.restartsLeft -= 1
+                    self.session.startRunning()
+                    self.applyControls()
+                }
             }
             .store(in: &cancellables)
     }
@@ -107,18 +121,31 @@ final class CameraEngine: NSObject, ObservableObject {
                 return
             }
             access = .allowed
+            UIApplication.shared.isIdleTimerDisabled = true
             let mode = self.mode, video = settings.video, choice = settings.hardwareDial
             sessionQueue.async {
                 self.hardwareChoice = choice
                 if !self.isPrepared { self.prepare(lens.device, mode: mode, video: video) }
+                self.wantsRunning = true
+                self.restartsLeft = 3
                 if !self.session.isRunning { self.session.startRunning() }
                 self.startMeter()
             }
         }
     }
 
-    func stop() {
+    @MainActor func stop() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        // Gives a clip that is still recording time to be saved after the app leaves the screen.
+        if isRecording, backgroundTask == .invalid {
+            backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
+                Task { @MainActor in self?.endBackgroundTask() }
+            }
+        }
         sessionQueue.async {
+            self.wantsRunning = false
+            self.pullTimer?.cancel()
+            self.pullTimer = nil
             self.meterTimer?.cancel()
             self.meterTimer = nil
             if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
@@ -126,12 +153,24 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    @MainActor private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
     // MARK: Changing things
 
     func update(_ change: (inout ManualControls) -> Void) {
         change(&controls)
         let next = controls
+        syncHardwareControl()
         sessionQueue.async {
+            // Moving the focus dial or choosing Auto takes over from a focus pull.
+            if next.focus != self.live.focus {
+                self.pullTimer?.cancel()
+                self.pullTimer = nil
+            }
             self.live = next
             self.applyControls()
         }
@@ -169,14 +208,27 @@ final class CameraEngine: NSObject, ObservableObject {
         reconfigure()
     }
 
+    func set(format: PhotoFormat) {
+        settings.photoFormat = format
+        self.format = closestFormat(to: format, in: formats)
+    }
+
     func apply(preset: CameraPreset) {
-        settings.photoFormat = closestFormat(to: preset.format, in: formats)
+        set(format: preset.format)
         angle = nil
         update { $0 = preset.controls }
     }
 
     private func closestFormat(to wanted: PhotoFormat, in available: [PhotoFormat]) -> PhotoFormat {
-        available.contains(wanted) ? wanted : available.first { $0.isRAW == wanted.isRAW } ?? available.first ?? .heif12
+        if available.contains(wanted) { return wanted }
+        // Without ProRAW, fall back to HEIF rather than to unprocessed RAW.
+        let fallbacks: [PhotoFormat] = switch wanted {
+        case .proRAWMax: [.proRAW12, .heifMax, .heif12]
+        case .proRAW12: [.heif12]
+        case .bayerRAW: [.proRAW12, .heif12]
+        case .heifMax, .heif12: [.heif12]
+        }
+        return fallbacks.first(where: available.contains) ?? available.first ?? .heif12
     }
 
     /// Focuses and meters at a point given in the upright picture, 0 to 1 on both axes.
@@ -215,9 +267,11 @@ final class CameraEngine: NSObject, ObservableObject {
         let start = reading.focus
         controls.focus = goal
         let next = controls
+        syncHardwareControl()
         sessionQueue.async {
             self.live = next
             self.pullTimer?.cancel()
+            self.pullTimer = nil
             guard let device = self.input?.device, device.isLockingFocusWithCustomLensPositionSupported else { return }
             let steps = max(1, Int(seconds * 30))
             var step = 0
@@ -253,12 +307,13 @@ final class CameraEngine: NSObject, ObservableObject {
     private func takePhoto() {
         guard !isCapturing else { return }
         isCapturing = true
-        let format = settings.photoFormat, details = shotDetails()
+        let format = self.format, details = shotDetails()
         Task { @MainActor in
             defer { isCapturing = false }
             do {
                 let photo = try await capture(format)
-                try await store.add(photo.data, fileExtension: photo.fileExtension, details: details, toPhotos: settings.saveToPhotos)
+                let shot = try await store.add(photo.data, fileExtension: photo.fileExtension, details: details)
+                await copyToPhotos([shot])
             } catch {
                 message = error.localizedDescription
             }
@@ -268,7 +323,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private func takeBracket() {
         guard !isCapturing else { return }
         isCapturing = true
-        let format = settings.photoFormat, details = shotDetails()
+        let format = self.format, details = shotDetails()
         let base = ExposurePair(iso: reading.iso, duration: reading.duration)
         let frames = ExposureSolver.bracket(base: base, frames: bracketCount, step: bracketStep, limits: limits)
         let merge = settings.mergeBrackets, group = UUID()
@@ -284,7 +339,7 @@ final class CameraEngine: NSObject, ObservableObject {
                     frameDetails.iso = frame.exposure.iso
                     frameDetails.bracketEV = frame.ev
                     frameDetails.bracketID = group
-                    saved.append(try await store.add(photo.data, fileExtension: photo.fileExtension, details: frameDetails, toPhotos: settings.saveToPhotos))
+                    saved.append(try await store.add(photo.data, fileExtension: photo.fileExtension, details: frameDetails))
                 }
             } catch {
                 message = error.localizedDescription
@@ -292,6 +347,7 @@ final class CameraEngine: NSObject, ObservableObject {
             bracketFrame = nil
             releaseExposure()
             isCapturing = false
+            await copyToPhotos(saved)
             guard merge, saved.count == frames.count else { return }
             isMerging = true
             defer { isMerging = false }
@@ -301,20 +357,35 @@ final class CameraEngine: NSObject, ObservableObject {
                 var mergedDetails = details
                 mergedDetails.bracketID = group
                 mergedDetails.isMerged = true
-                try await store.add(data, fileExtension: "heic", details: mergedDetails, toPhotos: settings.saveToPhotos)
+                let shot = try await store.add(data, fileExtension: "heic", details: mergedDetails)
+                await copyToPhotos([shot])
             } catch {
                 message = error.localizedDescription
             }
         }
     }
 
+    @MainActor private func copyToPhotos(_ shots: [Shot]) async {
+        guard settings.saveToPhotos else { return }
+        do {
+            for shot in shots { try await store.copyToPhotos(shot) }
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
     private func shotDetails() -> ShotDetails {
-        ShotDetails(shutter: reading.duration, iso: reading.iso, lens: lens?.label ?? "", kelvin: reading.kelvin, format: mode == .video ? settings.video.codec.rawValue : settings.photoFormat.short)
+        ShotDetails(shutter: reading.duration, iso: reading.iso, lens: lens?.label ?? "", kelvin: reading.kelvin, format: mode == .video ? settings.video.codec.rawValue : format.short)
     }
 
     private func capture(_ format: PhotoFormat) async throws -> CapturedPhoto {
         try await withCheckedThrowingContinuation { continuation in
             sessionQueue.async {
+                // capturePhoto raises an exception, which cannot be caught, without a working connection.
+                guard self.session.isRunning, let video = self.photoOutput.connection(with: .video), video.isActive, video.isEnabled else {
+                    continuation.resume(throwing: CameraError.noPhotoData)
+                    return
+                }
                 let settings = self.photoSettings(for: format)
                 if let connection = self.photoOutput.connection(with: .video), let angle = self.rotation?.videoRotationAngleForHorizonLevelCapture,
                    connection.isVideoRotationAngleSupported(angle) {
@@ -347,10 +418,12 @@ final class CameraEngine: NSObject, ObservableObject {
                 guard let self else { return }
                 self.isRecording = false
                 self.audioLevels = []
+                defer { self.endBackgroundTask() }
                 if let error { self.message = error.localizedDescription }
                 guard FileManager.default.fileExists(atPath: url.path) else { return }
                 do {
-                    try await self.store.add(movie: url, details: details, toPhotos: self.settings.saveToPhotos)
+                    let shot = try await self.store.add(movie: url, details: details)
+                    await self.copyToPhotos([shot])
                 } catch {
                     self.message = error.localizedDescription
                 }
@@ -367,7 +440,6 @@ final class CameraEngine: NSObject, ObservableObject {
             if let angle = self.rotation?.videoRotationAngleForHorizonLevelCapture, connection.isVideoRotationAngleSupported(angle) {
                 connection.videoRotationAngle = angle
             }
-            if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .auto }
             let codec = self.liveVideo.codec.type
             if self.movieOutput.availableVideoCodecTypes.contains(codec) {
                 self.movieOutput.setOutputSettings([AVVideoCodecKey: codec], for: connection)
@@ -375,6 +447,16 @@ final class CameraEngine: NSObject, ObservableObject {
             self.movieReceiver = receiver
             self.movieOutput.startRecording(to: url, recordingDelegate: receiver)
         }
+    }
+}
+
+/// Runs its action the first time only. Used from `sessionQueue`.
+private final class Once {
+    private var action: (() -> Void)?
+    init(_ action: @escaping () -> Void) { self.action = action }
+    func run() {
+        action?()
+        action = nil
     }
 }
 
@@ -390,8 +472,31 @@ private extension CameraEngine {
         }
     }
 
-    func prepare(_ device: AVCaptureDevice, mode: CaptureMode, video: VideoSettings) {
+    static let allFrameRates = [24.0, 25, 30, 60, 120]
+
+    /// Swaps any video choice this lens cannot do for the closest one it can.
+    static func resolved(_ video: VideoSettings, for device: AVCaptureDevice) -> VideoSettings {
+        let formats = ultraHD(device)
+        let rates = allFrameRates.filter { fps in formats.contains { supports($0, fps: fps) } }
+        var next = video
+        if !rates.contains(next.fps), let nearest = rates.min(by: { abs($0 - video.fps) < abs($1 - video.fps) }) { next.fps = nearest }
+        if next.codec == .proRes, !formats.contains(where: isProRes) { next.codec = .hevc }
+        if next.appleLog, !formats.contains(where: { $0.supportedColorSpaces.contains(.appleLog) && supports($0, fps: next.fps) }) {
+            next.appleLog = false
+        }
+        return next
+    }
+
+    func prepare(_ device: AVCaptureDevice, mode: CaptureMode, video requested: VideoSettings) {
         pullTimer?.cancel()
+        pullTimer = nil
+        let video = mode == .video ? Self.resolved(requested, for: device) : requested
+        if video != requested {
+            DispatchQueue.main.async {
+                self.settings.video = video
+                if let angle = self.angle { self.update { $0.shutter = ExposureSolver.shutter(angle: angle, fps: video.fps) } }
+            }
+        }
         liveMode = mode
         liveVideo = video
         session.beginConfiguration()
@@ -423,6 +528,10 @@ private extension CameraEngine {
             if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         }
         session.commitConfiguration()
+        // Set here rather than as recording starts, which would disturb the first frames.
+        if mode == .video, let connection = movieOutput.connection(with: .video), connection.isVideoStabilizationSupported {
+            connection.preferredVideoStabilizationMode = .auto
+        }
         // The lens only reports its photo sizes correctly once the change above has taken effect.
         if mode != .video {
             session.beginConfiguration()
@@ -481,8 +590,9 @@ private extension CameraEngine {
         let wantsProRes = video.codec == .proRes
         let matching = usable.filter { Self.isProRes($0) == wantsProRes }
         let candidates = matching.isEmpty ? usable : matching
-        let logFormats = video.appleLog ? candidates.filter { $0.supportedColorSpaces.contains(.appleLog) } : []
-        guard let format = logFormats.first ?? candidates.first else { return }
+        // Log may only exist on 10-bit formats, even when recording HEVC.
+        let logFormats = video.appleLog ? usable.filter { $0.supportedColorSpaces.contains(.appleLog) } : []
+        guard let format = logFormats.first(where: { Self.isProRes($0) == wantsProRes }) ?? logFormats.first ?? candidates.first else { return }
         locked(device) {
             device.activeFormat = format
             let frame = CMTime(value: 1, timescale: CMTimeScale(video.fps))
@@ -513,16 +623,15 @@ private extension CameraEngine {
             photoFormats += hasLargeSize ? [.heifMax, .heif12] : [.heif12]
         }
         let videoFormats = Self.ultraHD(device)
-        let rates = [24.0, 25, 30, 60, 120].filter { fps in videoFormats.contains { Self.supports($0, fps: fps) } }
+        let rates = Self.allFrameRates.filter { fps in videoFormats.contains { Self.supports($0, fps: fps) } }
         let codecs: [VideoCodec] = videoFormats.contains(where: Self.isProRes) ? [.hevc, .proRes] : [.hevc]
-        let log = videoFormats.contains { $0.supportedColorSpaces.contains(.appleLog) }
+        let log = videoFormats.contains { $0.supportedColorSpaces.contains(.appleLog) && Self.supports($0, fps: liveVideo.fps) }
 
         DispatchQueue.main.async {
             self.limits = next
             if !photoFormats.isEmpty {
                 self.formats = photoFormats
-                let format = self.closestFormat(to: self.settings.photoFormat, in: photoFormats)
-                if format != self.settings.photoFormat { self.settings.photoFormat = format }
+                self.format = self.closestFormat(to: self.settings.photoFormat, in: photoFormats)
             }
             self.frameRates = rates
             self.videoCodecs = codecs
@@ -551,8 +660,10 @@ private extension CameraEngine {
             let small = sizes.first { Int($0.width) * Int($0.height) >= 11_500_000 } ?? sizes.last
             if let size = format.isFullSize && !isBayer ? sizes.last : small { settings.maxPhotoDimensions = size }
         }
-        // Unprocessed RAW must be a single quick frame; the other formats can use Apple's processing.
-        settings.photoQualityPrioritization = isBayer ? .speed : .balanced
+        // Unprocessed RAW must be a single quick frame. With a manual exposure, only .speed stops iOS
+        // changing the shutter and ISO at capture.
+        let isManual = input?.device.exposureMode == .custom
+        settings.photoQualityPrioritization = isBayer || isManual ? .speed : .balanced
         settings.flashMode = .off
         return settings
     }
@@ -563,10 +674,12 @@ private extension CameraEngine {
         session.beginConfiguration()
         session.controls.forEach { session.removeControl($0) }
         let control: AVCaptureControl
+        let current = input.map { read($0.device) } ?? ExposureReading()
         switch hardwareChoice {
         case .shutter:
             let stops = Ladder.within(liveLimits.duration, Ladder.shutter)
             let picker = AVCaptureIndexPicker("Shutter", symbolName: "camera.aperture", localizedIndexTitles: stops.map(Readout.shutter))
+            picker.selectedIndex = Ladder.nearestIndex(to: log2(live.shutter ?? current.duration), in: stops.map { log2($0) })
             picker.setActionQueue(.main) { [weak self] index in
                 self?.angle = nil
                 self?.update { $0.shutter = stops[index] }
@@ -575,20 +688,45 @@ private extension CameraEngine {
         case .iso:
             let stops = Ladder.within(liveLimits.iso, Ladder.iso)
             let picker = AVCaptureIndexPicker("ISO", symbolName: "camera.filters", localizedIndexTitles: stops.map(Readout.iso))
+            picker.selectedIndex = Ladder.nearestIndex(to: log2(live.iso ?? current.iso), in: stops.map { log2($0) })
             picker.setActionQueue(.main) { [weak self] index in self?.update { $0.iso = stops[index] } }
             control = picker
         case .focus:
             let slider = AVCaptureSlider("Focus", symbolName: "scope", in: Float(0)...Float(1))
+            slider.value = Float((live.focus ?? current.focus).clamped(to: 0...1))
             slider.setActionQueue(.main) { [weak self] value in self?.update { $0.focus = Double(value) } }
             control = slider
         case .compensation:
             let slider = AVCaptureSlider("Exposure", symbolName: "plusminus.circle", in: Float(-3)...Float(3))
+            slider.value = Float(live.compensation.clamped(to: -3...3))
             slider.setActionQueue(.main) { [weak self] value in self?.update { $0.compensation = Double(value) } }
             control = slider
         }
         if session.canAddControl(control) { session.addControl(control) }
         session.setControlsDelegate(self, queue: .main)
         session.commitConfiguration()
+        DispatchQueue.main.async { self.hardwareControl = control }
+    }
+
+    /// Main thread. Keeps the Camera Control button on the value shown on screen.
+    func syncHardwareControl() {
+        guard #available(iOS 18.0, *) else { return }
+        if let picker = hardwareControl as? AVCaptureIndexPicker {
+            let titles = picker.localizedIndexTitles
+            let title: String? = switch picker.localizedTitle {
+            case "Shutter": controls.shutter.map(Readout.shutter)
+            case "ISO": controls.iso.map(Readout.iso)
+            default: nil
+            }
+            if let title, let index = titles.firstIndex(of: title), index != picker.selectedIndex { picker.selectedIndex = index }
+        } else if let slider = hardwareControl as? AVCaptureSlider {
+            let value: Float? = switch slider.localizedTitle {
+            case "Focus": controls.focus.map { Float($0.clamped(to: 0...1)) }
+            case "Exposure": Float(controls.compensation.clamped(to: -3...3))
+            default: nil
+            }
+            if let value, abs(value - slider.value) > 0.001 { slider.value = value }
+        }
     }
 
     func locked(_ device: AVCaptureDevice, _ body: () -> Void) {
@@ -642,9 +780,12 @@ private extension CameraEngine {
         let wanted = CMTime(seconds: pair.duration, preferredTimescale: 1_000_000_000)
         let duration = CMTimeMaximum(shortest, CMTimeMinimum(longest, wanted))
         let iso = Float(pair.iso).clamped(to: format.minISO...format.maxISO)
-        locked(device) {
-            device.setExposureModeCustom(duration: duration, iso: iso) { _ in done?() }
+        guard (try? device.lockForConfiguration()) != nil else {
+            done?()
+            return
         }
+        device.setExposureModeCustom(duration: duration, iso: iso) { _ in done?() }
+        device.unlockForConfiguration()
     }
 
     func read(_ device: AVCaptureDevice) -> ExposureReading {
@@ -685,13 +826,14 @@ private extension CameraEngine {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             sessionQueue.async {
                 self.isExposureHeld = true
-                guard let device = self.input?.device, device.isExposureModeSupported(.custom),
-                      (try? device.lockForConfiguration()) != nil else {
+                guard self.session.isRunning, let device = self.input?.device, device.isExposureModeSupported(.custom) else {
                     continuation.resume()
                     return
                 }
-                device.unlockForConfiguration()
-                self.expose(device, pair) { continuation.resume() }
+                // The completion never arrives if the camera stops first, so a timeout backs it up.
+                let once = Once { continuation.resume() }
+                self.sessionQueue.asyncAfter(deadline: .now() + pair.duration + 2) { once.run() }
+                self.expose(device, pair) { self.sessionQueue.async { once.run() } }
             }
         }
     }

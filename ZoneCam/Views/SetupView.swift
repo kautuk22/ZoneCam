@@ -60,7 +60,7 @@ struct SetupView: View {
             }
         }
         Section {
-            Picker("Photo format", selection: $settings.photoFormat) {
+            Picker("Photo format", selection: Binding(get: { camera.format }, set: { camera.set(format: $0) })) {
                 ForEach(camera.formats) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.inline)
@@ -94,6 +94,6 @@ struct SetupView: View {
 
     private func savePreset() {
         let name = newName.trimmingCharacters(in: .whitespaces)
-        settings.presets.append(CameraPreset(name: name.isEmpty ? "Preset \(settings.presets.count + 1)" : name, format: settings.photoFormat, controls: camera.controls))
+        settings.presets.append(CameraPreset(name: name.isEmpty ? "Preset \(settings.presets.count + 1)" : name, format: camera.format, controls: camera.controls))
     }
 }

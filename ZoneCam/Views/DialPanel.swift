@@ -112,6 +112,8 @@ struct DialPanel: View {
     }
 
     private func choose(_ index: Int) {
+        // The limits can shrink while a finger is still on the ruler.
+        guard stops.indices.contains(index) else { return }
         let stop = stops[index]
         switch dial {
         case .shutter: if usesAngles { camera.setAngle(stop) } else { camera.update { $0.shutter = stop } }
